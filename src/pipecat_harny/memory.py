@@ -34,6 +34,30 @@ def _fact_id(user: str, text: str) -> str:
     return hashlib.sha256(f"{user}\n{text}".encode()).hexdigest()
 
 
+_UNKNOWN_PERSON = "user-not-found-in-app"
+
+
+def _is_unknown_person(exc: Exception) -> bool:
+    """The app key named a person the app has not created yet (the API's 404 ``user-not-found-in-app``)."""
+    return str(getattr(exc, "error_code", None) or "").replace("_", "-") == _UNKNOWN_PERSON
+
+
+async def _add_person(client: Any, user: str) -> None:
+    """Create the person in the app (your id, no email). Harny SDK 0.1.9+ has ``ensure_user``; older versions send the
+    same request through the client's own connection. A 409 means a parallel call made the person a moment ago."""
+    try:
+        ensure = getattr(client, "ensure_user", None)
+        if ensure is not None:
+            await ensure(user)
+        else:
+            await client._request_json(
+                "POST", "/users", json_body={"identifier": user, "identifier_type": "app_id"}, auth_mode="app"
+            )
+    except Exception as exc:
+        if getattr(exc, "status_code", None) != 409:
+            raise
+
+
 def _text_of(content: Any) -> str:
     if isinstance(content, str):
         return content.strip()
@@ -116,6 +140,8 @@ class HarnyMemoryService(FrameProcessor):
                 timeout=self.recall_timeout_secs,
             )
         except Exception as exc:  # a memory problem never stops the call
+            if _is_unknown_person(exc):
+                return []  # nothing is remembered about a person Harny has not met yet; the first save adds them
             logger.warning(
                 f"Harny recall failed: {getattr(exc, 'error_code', None) or type(exc).__name__}"
             )
@@ -128,15 +154,24 @@ class HarnyMemoryService(FrameProcessor):
             lines.append(f"- ({when}) {result.content}" if when else f"- {result.content}")
         return lines
 
+    async def _ingest(self, text: str):
+        await self._client.ingest_data_point(
+            text,
+            id=_fact_id(self.user, text),
+            label="Voice conversation",
+            timestamp=_now_iso(),
+            user=self.user,
+        )
+
     async def _save(self, text: str):
         try:
-            await self._client.ingest_data_point(
-                text,
-                id=_fact_id(self.user, text),
-                label="Voice conversation",
-                timestamp=_now_iso(),
-                user=self.user,
-            )
+            try:
+                await self._ingest(text)
+            except Exception as exc:
+                if not _is_unknown_person(exc):
+                    raise
+                await _add_person(self._client, self.user)  # the first save for a new person creates them
+                await self._ingest(text)
         except Exception as exc:
             logger.warning(
                 f"Harny save failed: {getattr(exc, 'error_code', None) or type(exc).__name__}"
